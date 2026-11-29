@@ -44,7 +44,7 @@
 
     <!-- api docs -->
     <fileSet>
-      <directory>target/api</directory>
+      <directory>target/api/apidocs</directory>
       <outputDirectory>doc/api</outputDirectory>
       <includes>
         <include>**/**</include>
@@ -53,20 +53,12 @@
 
     <!-- xref docs -->
     <fileSet>
-      <directory>target/xref</directory>
+      <directory>target/reports/xref</directory>
       <outputDirectory>doc/xref</outputDirectory>
       <includes>
         <include>**/**</include>
       </includes>
     </fileSet>
 
-    <!-- docbook -->
-    <fileSet>
-      <directory>target/docbook/publish/en-US</directory>
-      <outputDirectory>doc/guide</outputDirectory>
-      <includes>
-        <include>**/**</include>
-      </includes>
-    </fileSet>
   </fileSets>
 </assembly>

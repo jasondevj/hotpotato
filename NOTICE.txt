@@ -1,18 +1,24 @@
                                   hotpotato
                                   =========
 
-Please visit the project web site for more information:
+Project page:
 
-  * http://hotpotato.biasedbit.com
+  * https://github.com/jasondevj/hotpotato
 
-Copyright 2010 Bruno de Carvalho
+Copyright 2026 Jason
 
-Bruno de Carvalho licenses this product to you under the Apache License,
-version 2.0 (the "License"); you may not use this product except in compliance
-with the License.
+hotpotato 2.0 and later is developed and maintained by Jason. It is derived from
+hotpotato 0.8 by Bruno de Carvalho (Copyright 2010 Bruno de Carvalho), which was
+released under the same license. Files that originate from that work keep his
+copyright notice; files changed since carry a notice saying so. As of 2.0 the
+classes live in the com.jasondevj.hotpotato packages (formerly com.biasedbit.hotpotato)
+and are published as com.jasondevj:hotpotato.
+
+hotpotato is licensed to you under the Apache License, version 2.0 (the
+"License"); you may not use this product except in compliance with the License.
 You may obtain a copy of the License at:
 
-   http://www.apache.org/licenses/LICENSE-2.0
+   https://www.apache.org/licenses/LICENSE-2.0
 
 Unless required by applicable law or agreed to in writing, software distributed
 under the License is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR
@@ -24,13 +30,13 @@ the 'license' directory of the distribution file, for the license terms of the
 components that this product depends on.
 
 -------------------------------------------------------------------------------
-This product depends on 'JBoss Netty', an open source Java NIO framework, which
-can be obtained at:
+This product depends on 'Netty', an asynchronous event-driven network application
+framework, which can be obtained at:
 
   * LICENSE:
     * license/LICENSE.netty.txt (Apache License 2.0)
   * HOMEPAGE:
-    * http://www.jboss.org/netty/
+    * https://netty.io/
 
 This product depends on 'SLF4J', a Simple Logging Facade for Java, which
 can be obtained at:
@@ -38,4 +44,4 @@ can be obtained at:
   * LICENSE:
     * license/LICENSE.slf4j.txt (MIT license)
   * HOMEPAGE:
-    * http://www.slf4j.org/
+    * https://www.slf4j.org/
