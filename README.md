@@ -35,27 +35,6 @@ hotpotato is on Maven Central:
 
 Gradle: `implementation("com.jasondevj:hotpotato:2.0.0")`
 
-Upgrading from 0.8
-------------------
-
-2.0 is a rewrite of the client core on Netty 4.2, so code using it needs a few changes:
-
-* The project moved: Maven coordinates are `com.jasondevj:hotpotato` (was `org.factor45.hotpotato:hotpotato`) and packages
-  are `com.jasondevj.hotpotato.*` (was `com.biasedbit.hotpotato.*`).
-
-* Netty types move from `org.jboss.netty.*` to `io.netty.*`: requests are `io.netty.handler.codec.http.HttpRequest`
-  (use `DefaultFullHttpRequest` for requests with a body), header names are `HttpHeaderNames.*`.
-* `HttpResponseProcessor.addData()`/`addLastData()` receive a `ByteBuf` that is only valid during the call.
-* Pipelining is a flag (`setPipelining(true)`) instead of `PipeliningHttpConnectionFactory` +
-  `EagerDrainHostContextFactory`.
-* `setUseNio()`/OIO are gone (`setTransport()`, default: fastest native transport), as are the pluggable
-  `HostContext`, `HttpConnection`, `TimeoutManager` and future factories, `StatsGatheringHttpClient` and
-  `VerboseHttpClient`: the event-queue architecture they plugged into no longer exists.
-* `HttpRequestFuture.isSuccess()` is now `false` for `setFailure(response, cause)` (the processor failed), as
-  documented.
-* HTTPS verifies certificates against the JDK trust store and checks the host name by default (0.8 trusted any
-  certificate). Use `setSslContext()` / `setVerifyHostname(false)` to change that.
-
 Performance notes
 -----------------
 
