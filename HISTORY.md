@@ -1,7 +1,7 @@
 hotpotato History
 =================
 
-2.1.0 (unreleased)
+2.1.0
 ------------
 * HTTP/2: `setHttp2Mode(Http2Mode.NEGOTIATED)` (ALPN over TLS, HTTP/1.1 otherwise) or `Http2Mode.PRIOR_KNOWLEDGE`
   (h2c, or h2-only ALPN). Multiplexed connections that pull queued requests like HTTP/1.1 ones; a request that times

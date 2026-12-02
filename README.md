@@ -29,11 +29,11 @@ hotpotato is on Maven Central:
 <dependency>
     <groupId>com.jasondevj</groupId>
     <artifactId>hotpotato</artifactId>
-    <version>2.0.0</version>
+    <version>2.1.0</version>
 </dependency>
 ```
 
-Gradle: `implementation("com.jasondevj:hotpotato:2.0.0")`
+Gradle: `implementation("com.jasondevj:hotpotato:2.1.0")`
 
 HTTP/2
 ------
