@@ -6,12 +6,12 @@
 #[path = "../common.rs"]
 mod common;
 
-use common::{Args, Stats, MEASURING, STOPPED, WARMUP};
+use common::{Args, Stats, STOPPED};
 use memchr::memmem;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
@@ -201,31 +201,10 @@ async fn connection(address: String, depth: usize, full_parse: bool, phase: Arc<
 
 fn main() {
     let args = Args::parse();
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(args.threads)
-        .enable_all()
-        .build()
-        .unwrap();
-    let phase = Arc::new(AtomicU8::new(WARMUP));
-
-    let tasks: Vec<_> = (0..args.connections)
-        .map(|_| runtime.spawn(connection(args.address.clone(), args.depth, args.full_parse, phase.clone())))
-        .collect();
-
-    std::thread::sleep(Duration::from_secs(args.warmup));
-    let cpu_start = common::cpu_seconds();
-    let start = Instant::now();
-    phase.store(MEASURING, Ordering::Relaxed);
-    std::thread::sleep(Duration::from_secs(args.measure));
-    phase.store(STOPPED, Ordering::Relaxed);
-    let seconds = start.elapsed().as_secs_f64();
-    let cpu = common::cpu_seconds() - cpu_start;
-
-    let mut total = Stats::new();
-    runtime.block_on(async {
-        for task in tasks {
-            total.merge(&task.await.unwrap());
-        }
+    let (address, depth, full_parse) = (args.address.clone(), args.depth, args.full_parse);
+    common::run(&args, move |connections, phase| {
+        (0..connections)
+            .map(|_| tokio::spawn(connection(address.clone(), depth, full_parse, phase.clone())))
+            .collect()
     });
-    common::print_result(&args, &total, seconds, cpu);
 }

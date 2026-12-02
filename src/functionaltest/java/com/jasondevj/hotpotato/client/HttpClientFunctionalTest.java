@@ -259,20 +259,23 @@ public class HttpClientFunctionalTest {
     }
 
     @Test
-    public void testBusyPollingRunsOnEpollAndIsRefusedElsewhere() {
+    public void testBusyPollingRunsOnEveryTransportButIoUring() {
         assertTrue(this.server.init());
-        this.client = new DefaultHttpClient();
-        this.client.setTransport(Transport.AUTO);
-        this.client.setBusyPollIo(true);
-        this.client.setIoThreads(1);
-        if (!io.netty.channel.epoll.Epoll.isAvailable()) {
-            assertThrows(IllegalStateException.class, this.client::init);
-            this.client = null;
-            return;
+        for (Transport transport : List.of(Transport.AUTO, Transport.NIO)) {
+            this.client = new DefaultHttpClient();
+            this.client.setTransport(transport);
+            this.client.setBusyPollIo(true);
+            this.client.setIoThreads(1);
+            assertTrue(this.client.init());
+            assertAllSucceedWithBody(this.executeStrings(500, get()));
+            this.client.terminate();
         }
 
-        assertTrue(this.client.init());
-        assertAllSucceedWithBody(this.executeStrings(500, get()));
+        this.client = new DefaultHttpClient();
+        this.client.setTransport(Transport.IO_URING);
+        this.client.setBusyPollIo(true);
+        assertThrows(IllegalStateException.class, this.client::init);
+        this.client = null;
     }
 
     @Test

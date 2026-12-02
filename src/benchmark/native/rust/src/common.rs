@@ -1,5 +1,7 @@
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::task::JoinHandle;
 
 pub const BUCKETS: usize = 200_000;
 
@@ -19,13 +21,14 @@ pub struct Args {
     // Only the raw client has parse modes; hyper always parses fully.
     #[allow(dead_code)]
     pub full_parse: bool,
+    pub per_thread: bool,
 }
 
 impl Args {
     pub fn parse() -> Args {
         let a: Vec<String> = std::env::args().collect();
-        if a.len() != 10 && a.len() != 11 {
-            eprintln!("usage: {} <label> <scenario> <host> <port> <connections> <depth> <threads> <warmup-s> <measure-s> [raw|full]", a[0]);
+        if !(10..=12).contains(&a.len()) {
+            eprintln!("usage: {} <label> <scenario> <host> <port> <connections> <depth> <threads> <warmup-s> <measure-s> [raw|full] [shared|per-thread]", a[0]);
             std::process::exit(2);
         }
         Args {
@@ -38,6 +41,7 @@ impl Args {
             warmup: a[8].parse().unwrap(),
             measure: a[9].parse().unwrap(),
             full_parse: a.get(10).map(|m| m == "full").unwrap_or(false),
+            per_thread: a.get(11).map(|m| m == "per-thread").unwrap_or(false),
         }
     }
 }
@@ -100,4 +104,60 @@ pub fn print_result(args: &Args, stats: &Stats, seconds: f64, cpu: f64) {
         cpu * 1e6 / requests, stats.percentile(0.50), stats.percentile(0.90), stats.percentile(0.99),
         stats.percentile(0.999)
     );
+}
+
+/// Runs the closed loop: `spawn(n, phase)` starts n connection tasks on the current runtime. "shared" puts all of them
+/// on one work-stealing runtime with `threads` workers, whose threads take turns polling a single I/O driver;
+/// "per-thread" gives each of `threads` threads its own single-threaded runtime and a share of the connections, the
+/// thread-per-core layout the C client and Netty's event loops use.
+pub fn run<S>(args: &Args, spawn: S)
+where
+    S: Fn(usize, Arc<AtomicU8>) -> Vec<JoinHandle<Stats>> + Send + Sync + 'static,
+{
+    let phase = Arc::new(AtomicU8::new(WARMUP));
+    let spawn = Arc::new(spawn);
+    let finish: Box<dyn FnOnce() -> Stats> = if args.per_thread {
+        let threads: Vec<_> = (0..args.threads)
+            .map(|t| {
+                let share = (t..args.connections).step_by(args.threads).count();
+                let (spawn, phase) = (spawn.clone(), phase.clone());
+                std::thread::spawn(move || {
+                    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+                    runtime.block_on(async move { collect(spawn(share, phase)).await })
+                })
+            })
+            .collect();
+        Box::new(move || {
+            threads.into_iter().fold(Stats::new(), |mut total, thread| {
+                total.merge(&thread.join().unwrap());
+                total
+            })
+        })
+    } else {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(args.threads)
+            .enable_all()
+            .build()
+            .unwrap();
+        let tasks = runtime.block_on(async { spawn(args.connections, phase.clone()) });
+        Box::new(move || runtime.block_on(collect(tasks)))
+    };
+
+    std::thread::sleep(Duration::from_secs(args.warmup));
+    let cpu_start = cpu_seconds();
+    let start = Instant::now();
+    phase.store(MEASURING, Ordering::Relaxed);
+    std::thread::sleep(Duration::from_secs(args.measure));
+    phase.store(STOPPED, Ordering::Relaxed);
+    let seconds = start.elapsed().as_secs_f64();
+    let cpu = cpu_seconds() - cpu_start;
+    print_result(args, &finish(), seconds, cpu);
+}
+
+async fn collect(tasks: Vec<JoinHandle<Stats>>) -> Stats {
+    let mut total = Stats::new();
+    for task in tasks {
+        total.merge(&task.await.unwrap());
+    }
+    total
 }

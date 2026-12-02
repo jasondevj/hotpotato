@@ -32,6 +32,8 @@ import io.netty.channel.uring.IoUring;
 import io.netty.channel.uring.IoUringIoHandler;
 import io.netty.channel.uring.IoUringSocketChannel;
 
+import java.nio.channels.spi.SelectorProvider;
+
 /**
  * Network transport used by {@link DefaultHttpClient}.
  * <p/>
@@ -78,25 +80,31 @@ public enum Transport {
     }
 
     /**
-     * Like {@link #resolve()}, for {@linkplain DefaultHttpClient#setBusyPollIo(boolean) busy polling}, which only
-     * epoll supports: {@link #AUTO} then picks epoll over io_uring.
+     * Like {@link #resolve()}, for {@linkplain DefaultHttpClient#setBusyPollIo(boolean) busy polling}, which io_uring
+     * doesn't support: {@link #AUTO} then picks epoll over io_uring on Linux.
      */
     public Transport resolveForBusyPolling() {
         Transport resolved = ((this == AUTO) && Epoll.isAvailable()) ? EPOLL : this.resolve();
-        if (resolved != EPOLL) {
-            throw new IllegalStateException("Busy polling needs the epoll transport (Linux), not " + resolved);
+        if (resolved == IO_URING) {
+            throw new IllegalStateException("Busy polling is not available with the io_uring transport");
         }
         return resolved;
     }
 
     // Spins in native code (epoll_wait with a zero timeout) instead of sleeping in the kernel.
     private static final SelectStrategyFactory BUSY_WAIT = () -> (select, hasTasks) -> SelectStrategy.BUSY_WAIT;
+    // kqueue and NIO treat BUSY_WAIT as a blocking wait, so ask them for a non-blocking poll every time instead.
+    private static final SelectStrategyFactory POLL_NOW = () -> (select, hasTasks) -> select.get();
 
     IoHandlerFactory ioHandlerFactory(boolean busyPoll) {
-        if (busyPoll) {
-            return EpollIoHandler.newFactory(0, BUSY_WAIT);
+        if (!busyPoll) {
+            return this.ioHandlerFactory();
         }
-        return this.ioHandlerFactory();
+        return switch (this.resolveForBusyPolling()) {
+            case EPOLL -> EpollIoHandler.newFactory(0, BUSY_WAIT);
+            case KQUEUE -> KQueueIoHandler.newFactory(0, POLL_NOW);
+            default -> NioIoHandler.newFactory(SelectorProvider.provider(), POLL_NOW);
+        };
     }
 
     IoHandlerFactory ioHandlerFactory() {

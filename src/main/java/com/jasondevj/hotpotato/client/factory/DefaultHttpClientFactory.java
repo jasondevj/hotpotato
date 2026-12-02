@@ -18,6 +18,7 @@
 package com.jasondevj.hotpotato.client.factory;
 
 import com.jasondevj.hotpotato.client.DefaultHttpClient;
+import com.jasondevj.hotpotato.client.Http2Mode;
 import com.jasondevj.hotpotato.client.HttpClient;
 import com.jasondevj.hotpotato.client.Transport;
 import io.netty.handler.ssl.SslContext;
@@ -38,13 +39,16 @@ public class DefaultHttpClientFactory implements HttpClientFactory {
     private boolean verifyHostname;
     private boolean autoInflate;
     private int requestChunkSize;
+    private int maxReadSize;
     private boolean aggregateResponseChunks;
     private int connectionTimeoutInMillis;
+    private int idleConnectionTimeoutInMillis;
     private int requestTimeoutInMillis;
     private int timeoutResolutionMillis;
     private int maxConnectionsPerHost;
     private int maxQueuedRequests;
     private boolean pipelining;
+    private Http2Mode http2Mode;
     private int maxRequestsInPipeline;
     private boolean allowNonIdempotentPipelining;
     private boolean restoreNonIdempotentOperations;
@@ -68,13 +72,16 @@ public class DefaultHttpClientFactory implements HttpClientFactory {
         this.verifyHostname = defaults.isVerifyHostname();
         this.autoInflate = defaults.isAutoInflate();
         this.requestChunkSize = defaults.getRequestChunkSize();
+        this.maxReadSize = defaults.getMaxReadSize();
         this.aggregateResponseChunks = defaults.isAggregateResponseChunks();
         this.connectionTimeoutInMillis = defaults.getConnectionTimeoutInMillis();
+        this.idleConnectionTimeoutInMillis = defaults.getIdleConnectionTimeoutInMillis();
         this.requestTimeoutInMillis = defaults.getRequestTimeoutInMillis();
         this.timeoutResolutionMillis = defaults.getTimeoutResolutionMillis();
         this.maxConnectionsPerHost = defaults.getMaxConnectionsPerHost();
         this.maxQueuedRequests = defaults.getMaxQueuedRequests();
         this.pipelining = defaults.isPipelining();
+        this.http2Mode = defaults.getHttp2Mode();
         this.maxRequestsInPipeline = defaults.getMaxRequestsInPipeline();
         this.allowNonIdempotentPipelining = defaults.isAllowNonIdempotentPipelining();
         this.restoreNonIdempotentOperations = defaults.isRestoreNonIdempotentOperations();
@@ -94,13 +101,16 @@ public class DefaultHttpClientFactory implements HttpClientFactory {
         client.setVerifyHostname(this.verifyHostname);
         client.setAutoInflate(this.autoInflate);
         client.setRequestChunkSize(this.requestChunkSize);
+        client.setMaxReadSize(this.maxReadSize);
         client.setAggregateResponseChunks(this.aggregateResponseChunks);
         client.setConnectionTimeoutInMillis(this.connectionTimeoutInMillis);
+        client.setIdleConnectionTimeoutInMillis(this.idleConnectionTimeoutInMillis);
         client.setRequestTimeoutInMillis(this.requestTimeoutInMillis);
         client.setTimeoutResolutionMillis(this.timeoutResolutionMillis);
         client.setMaxConnectionsPerHost(this.maxConnectionsPerHost);
         client.setMaxQueuedRequests(this.maxQueuedRequests);
         client.setPipelining(this.pipelining);
+        client.setHttp2Mode(this.http2Mode);
         client.setMaxRequestsInPipeline(this.maxRequestsInPipeline);
         client.setAllowNonIdempotentPipelining(this.allowNonIdempotentPipelining);
         client.setRestoreNonIdempotentOperations(this.restoreNonIdempotentOperations);
@@ -201,6 +211,30 @@ public class DefaultHttpClientFactory implements HttpClientFactory {
 
     public void setMaxQueuedRequests(int maxQueuedRequests) {
         this.maxQueuedRequests = maxQueuedRequests;
+    }
+
+    public int getMaxReadSize() {
+        return this.maxReadSize;
+    }
+
+    public void setMaxReadSize(int maxReadSize) {
+        this.maxReadSize = maxReadSize;
+    }
+
+    public int getIdleConnectionTimeoutInMillis() {
+        return this.idleConnectionTimeoutInMillis;
+    }
+
+    public void setIdleConnectionTimeoutInMillis(int idleConnectionTimeoutInMillis) {
+        this.idleConnectionTimeoutInMillis = idleConnectionTimeoutInMillis;
+    }
+
+    public Http2Mode getHttp2Mode() {
+        return this.http2Mode;
+    }
+
+    public void setHttp2Mode(Http2Mode http2Mode) {
+        this.http2Mode = http2Mode;
     }
 
     public boolean isPipelining() {

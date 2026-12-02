@@ -127,7 +127,8 @@ public class DefaultHttpRequestFuture<T> implements HttpRequestFuture<T> {
     private HttpResponse response;
     private Throwable cause;
     private long executionEnd;
-    private volatile long executionStart;
+    // Written by the I/O thread before completion, which publishes it.
+    private long executionStart;
     private volatile Object attachment;
     private volatile HttpClient httpClient;
     private final long creation;
@@ -187,6 +188,13 @@ public class DefaultHttpRequestFuture<T> implements HttpRequestFuture<T> {
     @Override
     public void markExecutionStart() {
         this.executionStart = System.nanoTime();
+    }
+
+    /**
+     * {@link #markExecutionStart()} with a {@link System#nanoTime()} reading the caller already has.
+     */
+    protected void markExecutionStart(long nanoTime) {
+        this.executionStart = nanoTime;
     }
 
     @Override
@@ -324,6 +332,11 @@ public class DefaultHttpRequestFuture<T> implements HttpRequestFuture<T> {
         this.result = result;
         this.response = response;
         this.cause = cause;
+        try {
+            this.onCompletion();
+        } catch (Throwable t) {
+            LOG.warn("Completion hook of {} failed.", t, this);
+        }
         this.state = DONE;
 
         Node head = (Node) STACK.getAndSet(this, CLOSED);
@@ -340,6 +353,13 @@ public class DefaultHttpRequestFuture<T> implements HttpRequestFuture<T> {
             this.notifyInRegistrationOrder(head, listeners);
         }
         return true;
+    }
+
+    /**
+     * Runs exactly once, on the completing thread, after the outcome is set and before any waiter or listener can
+     * observe it.
+     */
+    protected void onCompletion() {
     }
 
     @SuppressWarnings({"unchecked"})

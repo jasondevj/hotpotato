@@ -32,26 +32,34 @@ final class IoThread extends FastThreadLocalThread {
 
     final DefaultHttpClient owner;
     // Only ever touched by this thread.
-    private final Map<HostPool, PooledConnection> affinity = new IdentityHashMap<>();
+    private final Map<HostPool, HostConnection> affinity = new IdentityHashMap<>();
+    // Pool of the last host this thread submitted to: chained requests usually go to the same host, and checking it
+    // first skips the client's map lookup and its key allocation. Only ever touched by this thread.
+    HostPool lastPool;
+    // Queue limit slots this thread took from the client's RequestLimiter and hasn't used yet.
+    int slots;
+    // The connection whose input this thread is processing, if any: a request a callback sends from here can go to it,
+    // since the response just delivered freed room on it. Only ever touched by this thread.
+    HostConnection current;
 
     IoThread(ThreadGroup group, Runnable task, String name, DefaultHttpClient owner) {
         super(group, task, name);
         this.owner = owner;
     }
 
-    PooledConnection connectionFor(HostPool pool) {
+    HostConnection connectionFor(HostPool pool) {
         return this.affinity.get(pool);
     }
 
-    void register(HostPool pool, PooledConnection connection) {
+    void register(HostPool pool, HostConnection connection) {
         this.affinity.putIfAbsent(pool, connection);
     }
 
-    void unregister(HostPool pool, PooledConnection connection) {
+    void unregister(HostPool pool, HostConnection connection) {
         if (!this.affinity.remove(pool, connection)) {
             return;
         }
-        for (PooledConnection other : pool.connections) {
+        for (HostConnection other : pool.connections) {
             if ((other != connection) && other.isUsableFromCurrentThread()) {
                 this.affinity.put(pool, other);
                 return;

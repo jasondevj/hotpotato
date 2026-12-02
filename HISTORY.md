@@ -1,6 +1,45 @@
 hotpotato History
 =================
 
+2.1.0 (unreleased)
+------------
+* HTTP/2: `setHttp2Mode(Http2Mode.NEGOTIATED)` (ALPN over TLS, HTTP/1.1 otherwise) or `Http2Mode.PRIOR_KNOWLEDGE`
+  (h2c, or h2-only ALPN). Multiplexed connections that pull queued requests like HTTP/1.1 ones; a request that times
+  out or is cancelled resets only its stream; requests the server refused or never processed (REFUSED_STREAM, above a
+  GOAWAY's last stream) are retried whatever their method. Adds a dependency on `netty-codec-http2`.
+* New HTTP/1.1 codec in place of Netty's HttpClientCodec, HttpContentDecompressor and HttpObjectAggregator: responses
+  are parsed straight out of the socket buffers (header block kept as bytes until `headers()` is called, bodies handed
+  over as slices) and requests are encoded into one buffer per write batch without touching the caller's request.
+  Accepts and rejects what Netty's codec did (differential tests over every split point). Pipelined workloads: 38-56%
+  less CPU and 74-79% less allocation per request, 21-22% more throughput when submitting from a thread.
+* Idle connections are closed after `setIdleConnectionTimeoutInMillis()` (default 30s, 0 disables), or after half of a
+  server's `Keep-Alive: timeout`, so requests are not sent on connections the server or a NAT is about to drop.
+* The queue limit (`setMaxQueuedRequests`) no longer costs a contended counter update per request: I/O threads reserve
+  slots in batches. Pipelined CPU per request dropped another 25%.
+* Requests chained from a listener reuse the thread's last host pool (no map lookup or key allocation).
+* `DefaultHttpClient.send(host, port, request, HttpExchange)`: an allocation-free alternative to `execute()`. A reusable
+  `HttpExchange` gets the response head, the body as (buffer, index, length) and the completion through callbacks, all
+  only valid during the call. Sent again from its own callback over HTTP/1.1 it allocates nothing per request, and
+  pipelined loops use about 30% less CPU than with futures and listeners.
+* `setBusyPollIo()` now works with kqueue and NIO as well as epoll (Netty treats busy-waiting as a blocking wait on
+  those, so the client polls without blocking instead). io_uring still refuses it.
+* The default number of I/O threads is one per core instead of Netty's two: up to 10% more keep-alive throughput on
+  Linux, no change on macOS.
+* A request sent from a response callback goes to the connection that delivered the response, even when its thread
+  serves several connections, instead of through the host's shared queue; a connection also counts the slot of the
+  response it is delivering as free. Linux, `HttpExchange` pipelining: 18% more throughput, 24% less CPU.
+* Response heads are scanned in one pass over a single copy, field values eight bytes at a time: 10% more pipelined
+  throughput on Linux, 9-12% less CPU on macOS.
+* `setMaxReadSize()`, default 256 KB (Netty's default is 64 KB): with 200 requests in flight per connection, a third
+  more throughput and less CPU per request on Linux.
+* Fixed: `setVerifyHostname(false)` was ignored, since Netty 4.2 client TLS contexts verify host names by default.
+* Fixed: a malformed response was handed to the processor as a successful response (Netty reports decoding failures
+  in a decoder result the client never checked) and could stall the requests pipelined behind it; it now fails the
+  request and closes the connection.
+* Fixed: a CONNECT tunnel or 101 Switching Protocols response left the connection in the pool.
+* Fixed: an exception thrown by `HttpResponseProcessor.getProcessedResponse()` failed the next request in the pipeline
+  and left its own request unfinished forever.
+
 2.0.0
 ------------
 * New maintainer (Jason) and namespace: published as com.jasondevj:hotpotato, packages moved from com.biasedbit.hotpotato

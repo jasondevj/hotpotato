@@ -16,7 +16,9 @@
 
 package com.jasondevj.hotpotato.benchmark;
 
+import com.jasondevj.hotpotato.client.DefaultHttpClient;
 import com.jasondevj.hotpotato.client.HttpClient;
+import com.jasondevj.hotpotato.client.HttpExchange;
 import com.jasondevj.hotpotato.client.Transport;
 import com.jasondevj.hotpotato.client.factory.DefaultHttpClientFactory;
 import com.jasondevj.hotpotato.request.HttpRequestFuture;
@@ -39,17 +41,23 @@ import java.util.concurrent.Semaphore;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BiConsumer;
 import java.util.function.Supplier;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
- * End-to-end client benchmark. Only uses API that exists in every hotpotato version being compared, so the very same
- * source can be compiled against an old and a new build and run against {@link BenchmarkServer}.
+ * End-to-end client benchmark, run against {@link BenchmarkServer}. {@code src/benchmark/compare.sh} builds each
+ * compared version with its own copy of this class, so scenarios using newer API (the {@code exchange-*} ones) are
+ * simply missing from older builds.
  * <p/>
  * Each invocation is one fork: it warms up, measures, and prints a single {@code RESULT} line.
  * <p/>
  * Usage: {@code ClientBenchmark <label> <scenario> <host> <port> [warmupSeconds] [measureSeconds]}
  * <p/>
- * {@code -Dhotpotato.transport=NIO|KQUEUE|EPOLL|IO_URING} overrides the default (fastest available) transport.
+ * {@code -Dhotpotato.transport=NIO|KQUEUE|EPOLL|IO_URING} overrides the default (fastest available) transport;
+ * {@code hotpotato.ioThreads}, {@code awaitSpinMicros}, {@code maxQueuedRequests}, {@code busyPollIo},
+ * {@code maxReadSize} and {@code pipelineDepth} (requests in flight per pipelining connection) tune the client.
  * {@code src/benchmark/legacy} holds the same harness for pre-2.0 (Netty 3) builds.
  *
  * @author Jason
@@ -59,6 +67,8 @@ public final class ClientBenchmark {
     private static final int BURST_SIZE = 4000;
     private static final int ASYNC_IN_FLIGHT = 512;
     private static final int CONCURRENT_CALLERS = 64;
+    // Requests in flight per pipelining connection; the chained pipelined workloads keep every connection full.
+    private static final int PIPELINE_DEPTH = Integer.getInteger("hotpotato.pipelineDepth", 50);
 
     private final String host;
     private final int port;
@@ -77,6 +87,8 @@ public final class ClientBenchmark {
         factory.setAwaitSpinMicros(Integer.getInteger("hotpotato.awaitSpinMicros", 0));
         factory.setMaxQueuedRequests(Integer.getInteger("hotpotato.maxQueuedRequests", Short.MAX_VALUE));
         factory.setBusyPollIo(Boolean.getBoolean("hotpotato.busyPollIo"));
+        factory.setMaxReadSize(Integer.getInteger("hotpotato.maxReadSize", factory.getMaxReadSize()));
+        factory.setMaxRequestsInPipeline(PIPELINE_DEPTH);
         factory.setMaxConnectionsPerHost(connections);
         factory.setConnectionTimeoutInMillis(10000);
         factory.setRequestTimeoutInMillis(2000);
@@ -202,6 +214,79 @@ public final class ClientBenchmark {
         }
     }
 
+    /**
+     * Like {@link #chained(int)}, through the allocation-free {@link HttpExchange} API: each chain is one exchange that
+     * sends its next request from its own completion callback.
+     */
+    private Workload exchanges(int chains) {
+        return (client, deadline, histogram, stats) -> {
+            LongAdder completed = new LongAdder();
+            CountDownLatch finished = new CountDownLatch(chains);
+            for (int i = 0; i < chains; i++) {
+                new ExchangeChain((DefaultHttpClient) client, deadline, histogram, stats, completed, finished).next();
+            }
+            finished.await();
+            return completed.sum();
+        };
+    }
+
+    private final class ExchangeChain extends HttpExchange {
+
+        private final DefaultHttpClient client;
+        private final long deadline;
+        private final Histogram histogram;
+        private final Stats stats;
+        private final LongAdder completed;
+        private final CountDownLatch finished;
+        private long start;
+
+        ExchangeChain(DefaultHttpClient client, long deadline, Histogram histogram, Stats stats, LongAdder completed,
+                      CountDownLatch finished) {
+            this.client = client;
+            this.deadline = deadline;
+            this.histogram = histogram;
+            this.stats = stats;
+            this.completed = completed;
+            this.finished = finished;
+        }
+
+        void next() {
+            this.start = System.nanoTime();
+            this.client.send(host, port, request, this);
+        }
+
+        @Override
+        protected boolean onHead(io.netty.handler.codec.http.HttpResponse head) {
+            return false;
+        }
+
+        @Override
+        protected void onComplete(io.netty.handler.codec.http.HttpResponse response) {
+            if (response.status().code() != 200) {
+                this.stats.failures.incrementAndGet();
+            }
+            this.done();
+        }
+
+        @Override
+        protected void onFailure(Throwable cause) {
+            this.stats.failures.incrementAndGet();
+            this.stats.firstFailure.compareAndSet(null, String.valueOf(cause).replace('"', '\''));
+            this.done();
+        }
+
+        private void done() {
+            long now = System.nanoTime();
+            this.histogram.recordConcurrent(now - this.start);
+            this.completed.increment();
+            if (now < this.deadline) {
+                this.next();
+            } else {
+                this.finished.countDown();
+            }
+        }
+    }
+
     private Workload asyncBounded() {
         return (client, deadline, histogram, stats) -> {
             Semaphore inFlight = new Semaphore(ASYNC_IN_FLIGHT);
@@ -310,6 +395,85 @@ public final class ClientBenchmark {
         };
     }
 
+    /**
+     * The JDK client's asynchronous API, chained like {@link #chained(int)}: each chain sends its next request when the
+     * previous one completes. Each chain keeps its own histogram: the JDK's default executor may complete every
+     * response on a different thread, and a per-thread shard would then cost a new histogram per request.
+     */
+    private Workload jdkChained(int chains) {
+        return (unused, deadline, histogram, stats) -> {
+            java.net.http.HttpRequest request = java.net.http.HttpRequest
+                    .newBuilder(URI.create("http://" + this.host + ":" + this.port + "/")).GET().build();
+            LongAdder completed = new LongAdder();
+            CountDownLatch finished = new CountDownLatch(chains);
+            AtomicReference<Throwable> error = new AtomicReference<>();
+            JdkChain[] all = new JdkChain[chains];
+            for (int i = 0; i < chains; i++) {
+                all[i] = new JdkChain(request, deadline, stats, completed, finished, error);
+                all[i].next();
+            }
+            finished.await();
+            if (error.get() != null) {
+                throw new RuntimeException(error.get());
+            }
+            for (JdkChain chain : all) {
+                histogram.merge(chain.histogram);
+            }
+            return completed.sum();
+        };
+    }
+
+    private final class JdkChain implements BiConsumer<HttpResponse<Void>, Throwable> {
+
+        private final java.net.http.HttpRequest request;
+        private final long deadline;
+        private final Histogram histogram = new Histogram();
+        private final Stats stats;
+        private final LongAdder completed;
+        private final CountDownLatch finished;
+        private final AtomicReference<Throwable> error;
+        private long start;
+
+        JdkChain(java.net.http.HttpRequest request, long deadline, Stats stats, LongAdder completed,
+                 CountDownLatch finished, AtomicReference<Throwable> error) {
+            this.request = request;
+            this.deadline = deadline;
+            this.stats = stats;
+            this.completed = completed;
+            this.finished = finished;
+            this.error = error;
+        }
+
+        void next() {
+            this.start = System.nanoTime();
+            ClientBenchmark.this.jdkClient.sendAsync(this.request, HttpResponse.BodyHandlers.discarding())
+                                          .whenComplete(this);
+        }
+
+        @Override
+        public void accept(HttpResponse<Void> response, Throwable failure) {
+            long now = System.nanoTime();
+            try {
+                if (failure != null) {
+                    throw failure;
+                }
+                this.histogram.record(now - this.start);
+                if (response.statusCode() != 200) {
+                    this.stats.failures.incrementAndGet();
+                }
+                this.completed.increment();
+                if (now < this.deadline) {
+                    this.next();
+                    return;
+                }
+            } catch (Throwable e) {
+                // whenComplete() swallows what its action throws; without this the chain would stop silently.
+                this.error.compareAndSet(null, e);
+            }
+            this.finished.countDown();
+        }
+    }
+
     private java.net.http.HttpClient jdkClient;
 
     private record Scenario(DefaultHttpClientFactory factory, Workload workload) {
@@ -321,15 +485,38 @@ public final class ClientBenchmark {
             case "burst-default" -> new Scenario(factory(false, 10), burst(BodyAsStringProcessor::new));
             case "async-pipelined" -> new Scenario(factory(true, 10), asyncBounded());
             case "async-pipelined-4t" -> new Scenario(factory(true, 10), asyncBoundedThreads(4));
-            case "chained-pipelined" -> new Scenario(factory(true, 10), chained(500));
+            case "chained-pipelined" -> new Scenario(factory(true, 10), chained(10 * PIPELINE_DEPTH));
             case "chained-keepalive-16" -> new Scenario(factory(false, 16), chained(16));
             case "chained-sequential" -> new Scenario(factory(false, 1), chained(1));
+            case "exchange-pipelined" -> new Scenario(factory(true, 10), exchanges(10 * PIPELINE_DEPTH));
+            case "exchange-keepalive-16" -> new Scenario(factory(false, 16), exchanges(16));
+            case "exchange-sequential" -> new Scenario(factory(false, 1), exchanges(1));
             case "sequential" -> new Scenario(factory(false, 1), synchronousCallers(1));
             case "concurrent" -> new Scenario(factory(false, 16), synchronousCallers(CONCURRENT_CALLERS));
             case "keepalive-16" -> new Scenario(factory(false, 16), synchronousCallers(16));
             case "jdk-sequential" -> new Scenario(null, jdkSynchronousCallers(1));
+            case "jdk-async-sequential" -> new Scenario(null, jdkChained(1));
             case "jdk-keepalive-16" -> new Scenario(null, jdkSynchronousCallers(16));
-            default -> throw new IllegalArgumentException("Unknown scenario: " + name);
+            default -> this.keepAliveScenario(name);
+        };
+    }
+
+    /**
+     * {@code [chained-|exchange-|jdk-|jdk-async-]keepalive-N}: N connections with one request in flight each, for any N.
+     */
+    private Scenario keepAliveScenario(String name) {
+        Matcher m = Pattern.compile("(chained-|exchange-|jdk-async-|jdk-)?keepalive-(\\d+)").matcher(name);
+        if (!m.matches()) {
+            throw new IllegalArgumentException("Unknown scenario: " + name);
+        }
+        int connections = Integer.parseInt(m.group(2));
+        String kind = m.group(1) == null ? "" : m.group(1);
+        return switch (kind) {
+            case "chained-" -> new Scenario(factory(false, connections), chained(connections));
+            case "exchange-" -> new Scenario(factory(false, connections), exchanges(connections));
+            case "jdk-" -> new Scenario(null, jdkSynchronousCallers(connections));
+            case "jdk-async-" -> new Scenario(null, jdkChained(connections));
+            default -> new Scenario(factory(false, connections), synchronousCallers(connections));
         };
     }
 

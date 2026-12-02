@@ -22,6 +22,7 @@ import com.jasondevj.hotpotato.request.HttpRequestFuture;
 import com.jasondevj.hotpotato.response.DiscardProcessor;
 import com.jasondevj.hotpotato.response.HttpResponseProcessor;
 import io.netty.bootstrap.Bootstrap;
+import io.netty.channel.AdaptiveRecvByteBufAllocator;
 import io.netty.channel.ChannelFuture;
 import io.netty.channel.ChannelInitializer;
 import io.netty.channel.ChannelOption;
@@ -29,17 +30,16 @@ import io.netty.channel.ChannelPipeline;
 import io.netty.channel.EventLoopGroup;
 import io.netty.channel.MultiThreadIoEventLoopGroup;
 import io.netty.channel.socket.SocketChannel;
-import io.netty.handler.codec.http.HttpClientCodec;
-import io.netty.handler.codec.http.HttpContentDecompressor;
-import io.netty.handler.codec.http.HttpDecoderConfig;
 import io.netty.handler.codec.http.HttpHeaderNames;
 import io.netty.handler.codec.http.HttpHeaderValues;
-import io.netty.handler.codec.http.HttpObjectAggregator;
 import io.netty.handler.codec.http.HttpRequest;
+import io.netty.handler.ssl.ApplicationProtocolConfig;
+import io.netty.handler.ssl.ApplicationProtocolNames;
 import io.netty.handler.ssl.SslContext;
 import io.netty.handler.ssl.SslContextBuilder;
 import io.netty.handler.ssl.SslHandler;
 import io.netty.resolver.NoopAddressResolverGroup;
+import io.netty.util.NettyRuntime;
 import io.netty.util.concurrent.DefaultThreadFactory;
 import io.netty.util.concurrent.ScheduledFuture;
 
@@ -55,11 +55,10 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * Default {@link HttpClient}: a thread-safe, Netty 4 based HTTP/1.1 client with keep-alive connection pooling and
- * optional pipelining.
+ * optional pipelining, and optionally HTTP/2 ({@link #setHttp2Mode(Http2Mode)}).
  * <p/>
  * <h3>Threading</h3> There is no dispatcher thread and no lock on the request path. Each host:port gets a lock-free
  * request queue; {@code execute()} enqueues on the caller's thread and wakes an idle connection if there is one.
@@ -71,8 +70,10 @@ import java.util.concurrent.atomic.AtomicInteger;
  * responses may complete in any order across connections.
  * <p/>
  * <h3>Timeouts</h3> Each request's timeout starts when it is written. Expired requests fail with
- * {@link HttpRequestFuture#TIMED_OUT} and the connection they were on is closed (a late response could otherwise be
- * matched to the wrong request); idempotent requests still in flight on it are retried on another connection.
+ * {@link HttpRequestFuture#TIMED_OUT}. Over HTTP/1.1 the connection they were on is closed (a late response could
+ * otherwise be matched to the wrong request) and idempotent requests still in flight on it are retried on another
+ * connection; over HTTP/2 only the request's stream is reset. Connections left idle for
+ * {@linkplain #setIdleConnectionTimeoutInMillis(int) a while} are closed.
  * <p/>
  * <div class="note">
  * <div class="header">Note:</div>
@@ -89,7 +90,8 @@ public class DefaultHttpClient implements HttpClient {
 
     private static final Logger LOG = Logger.getLogger(DefaultHttpClient.class);
 
-    private static final int MAX_AGGREGATED_RESPONSE_BYTES = 1048576;
+    static final int MAX_INITIAL_LINE_LENGTH = 4096;
+    static final int MAX_HEADER_SIZE = 8192;
     private static final long POOL_SWEEP_INTERVAL_MILLIS = 5000;
 
     // configuration defaults -----------------------------------------------------------------------------------------
@@ -98,13 +100,16 @@ public class DefaultHttpClient implements HttpClient {
     protected static final boolean VERIFY_HOSTNAME = true;
     protected static final boolean AUTO_INFLATE = false;
     protected static final int REQUEST_CHUNK_SIZE = 8192;
+    protected static final int MAX_READ_SIZE = 262144;
     protected static final boolean AGGREGATE_RESPONSE_CHUNKS = false;
     protected static final int CONNECTION_TIMEOUT_IN_MILLIS = 2000;
+    protected static final int IDLE_CONNECTION_TIMEOUT_IN_MILLIS = 30000;
     protected static final int REQUEST_TIMEOUT_IN_MILLIS = 2000;
     protected static final int TIMEOUT_RESOLUTION_IN_MILLIS = 10;
     protected static final int MAX_CONNECTIONS_PER_HOST = 3;
     protected static final int MAX_QUEUED_REQUESTS = Short.MAX_VALUE;
     protected static final boolean PIPELINING = false;
+    protected static final Http2Mode HTTP2_MODE = Http2Mode.DISABLED;
     protected static final int MAX_REQUESTS_IN_PIPELINE = 50;
     protected static final boolean ALLOW_NON_IDEMPOTENT_PIPELINING = false;
     protected static final boolean RESTORE_NON_IDEMPOTENT_OPERATIONS = false;
@@ -123,13 +128,16 @@ public class DefaultHttpClient implements HttpClient {
     private boolean verifyHostname = VERIFY_HOSTNAME;
     private boolean autoInflate = AUTO_INFLATE;
     private int requestChunkSize = REQUEST_CHUNK_SIZE;
+    private int maxReadSize = MAX_READ_SIZE;
     private boolean aggregateResponseChunks = AGGREGATE_RESPONSE_CHUNKS;
     private int connectionTimeoutInMillis = CONNECTION_TIMEOUT_IN_MILLIS;
+    private int idleConnectionTimeoutInMillis = IDLE_CONNECTION_TIMEOUT_IN_MILLIS;
     private int requestTimeoutInMillis = REQUEST_TIMEOUT_IN_MILLIS;
     private int timeoutResolutionInMillis = TIMEOUT_RESOLUTION_IN_MILLIS;
     private int maxConnectionsPerHost = MAX_CONNECTIONS_PER_HOST;
     private int maxQueuedRequests = MAX_QUEUED_REQUESTS;
     private boolean pipelining = PIPELINING;
+    private Http2Mode http2Mode = HTTP2_MODE;
     private int maxRequestsInPipeline = MAX_REQUESTS_IN_PIPELINE;
     private boolean allowNonIdempotentPipelining = ALLOW_NON_IDEMPOTENT_PIPELINING;
     private boolean restoreNonIdempotentOperations = RESTORE_NON_IDEMPOTENT_OPERATIONS;
@@ -143,15 +151,12 @@ public class DefaultHttpClient implements HttpClient {
     // internal vars --------------------------------------------------------------------------------------------------
 
     private final Map<HostKey, HostPool> pools = new ConcurrentHashMap<>();
-    private final AtomicInteger queuedRequests = new AtomicInteger();
-    // Fixed at init(); an unlimited queue skips the shared counter, which every I/O thread would otherwise hit twice
-    // per request.
-    private boolean countQueuedRequests;
+    // Null when unfinished requests are not limited (fixed at init()).
+    private RequestLimiter limiter;
     private volatile boolean initialised;
     private volatile boolean terminating;
     private EventLoopGroup group;
     private Bootstrap bootstrap;
-    private HttpDecoderConfig decoderConfig;
     // Blocking DNS lookups run here, never on an event loop.
     private ExecutorService resolver;
     private ScheduledFuture<?> poolSweeper;
@@ -167,7 +172,17 @@ public class DefaultHttpClient implements HttpClient {
 
         if (this.useSsl && (this.sslContext == null)) {
             try {
-                this.sslContext = SslContextBuilder.forClient().build();
+                SslContextBuilder builder = SslContextBuilder.forClient();
+                if (this.http2Mode != Http2Mode.DISABLED) {
+                    String[] protocols = this.http2Mode == Http2Mode.PRIOR_KNOWLEDGE ?
+                            new String[]{ApplicationProtocolNames.HTTP_2} :
+                            new String[]{ApplicationProtocolNames.HTTP_2, ApplicationProtocolNames.HTTP_1_1};
+                    builder.applicationProtocolConfig(new ApplicationProtocolConfig(
+                            ApplicationProtocolConfig.Protocol.ALPN,
+                            ApplicationProtocolConfig.SelectorFailureBehavior.NO_ADVERTISE,
+                            ApplicationProtocolConfig.SelectedListenerFailureBehavior.ACCEPT, protocols));
+                }
+                this.sslContext = builder.build();
             } catch (SSLException e) {
                 LOG.error("Failed to create the default TLS context.", e);
                 return false;
@@ -182,18 +197,19 @@ public class DefaultHttpClient implements HttpClient {
                 return new IoThread(this.threadGroup, task, name, owner);
             }
         };
-        this.group = new MultiThreadIoEventLoopGroup(this.ioThreads, threads,
-                                                     resolved.ioHandlerFactory(this.busyPollIo));
+        int threadCount = this.ioThreads > 0 ? this.ioThreads :
+                          Integer.getInteger("io.netty.eventLoopThreads", NettyRuntime.availableProcessors());
+        this.group = new MultiThreadIoEventLoopGroup(threadCount, threads, resolved.ioHandlerFactory(this.busyPollIo));
         this.bootstrap = new Bootstrap()
                 .group(this.group)
                 .channel(resolved.socketChannelClass())
                 .resolver(NoopAddressResolverGroup.INSTANCE)
                 .option(ChannelOption.TCP_NODELAY, true)
-                .option(ChannelOption.CONNECT_TIMEOUT_MILLIS, this.connectionTimeoutInMillis);
-        this.decoderConfig = new HttpDecoderConfig()
-                .setMaxInitialLineLength(4096)
-                .setMaxHeaderSize(8192)
-                .setMaxChunkSize(this.requestChunkSize);
+                .option(ChannelOption.CONNECT_TIMEOUT_MILLIS, this.connectionTimeoutInMillis)
+                // Up to 16 reads per readiness event, like the channel's own default allocator (a new one reads once).
+                .option(ChannelOption.RECVBUF_ALLOCATOR,
+                        new AdaptiveRecvByteBufAllocator(64, Math.min(2048, this.maxReadSize), this.maxReadSize)
+                                .maxMessagesPerRead(16));
         this.resolver = Executors.newThreadPerTaskExecutor(Thread.ofVirtual().name("hotpotato-resolver-", 0).factory());
         if (this.cleanupInactiveHostContexts) {
             this.poolSweeper = this.group.next().scheduleWithFixedDelay(this::sweepInactivePools,
@@ -202,7 +218,9 @@ public class DefaultHttpClient implements HttpClient {
                                                                         TimeUnit.MILLISECONDS);
         }
 
-        this.countQueuedRequests = this.maxQueuedRequests != Integer.MAX_VALUE;
+        this.limiter = this.maxQueuedRequests != Integer.MAX_VALUE ?
+                       new RequestLimiter(this, this.maxQueuedRequests,
+                                          ((MultiThreadIoEventLoopGroup) this.group).executorCount()) : null;
         LOG.debug("{} initialised with {} transport.", this, resolved);
         this.initialised = true;
         return true;
@@ -222,7 +240,7 @@ public class DefaultHttpClient implements HttpClient {
         for (HostPool pool : this.pools.values()) {
             pool.retired = true;
             pool.failPending(HttpRequestFuture.SHUTTING_DOWN);
-            for (PooledConnection connection : pool.connections) {
+            for (HostConnection connection : pool.connections) {
                 connection.close();
             }
         }
@@ -253,6 +271,71 @@ public class DefaultHttpClient implements HttpClient {
     public <T> HttpRequestFuture<T> execute(String host, int port, int timeout, HttpRequest request,
                                             HttpResponseProcessor<T> processor)
             throws CannotExecuteRequestException {
+        this.checkCanSend(host, port, request);
+        if (processor == null) {
+            throw new IllegalArgumentException("HttpResponseProcessor cannot be null");
+        }
+
+        RequestLimiter limiter = this.limiter;
+        if ((limiter != null) && !limiter.tryAcquire()) {
+            throw new CannotExecuteRequestException("Request queue is full");
+        }
+
+        if (this.autoInflate) {
+            request.headers().set(HttpHeaderNames.ACCEPT_ENCODING, HttpHeaderValues.GZIP_DEFLATE);
+        }
+
+        PendingRequest pending = new PendingRequest(request, processor, timeout, this.awaitSpinMicros * 1000L,
+                                                    limiter);
+        this.submit(host, port, pending);
+        @SuppressWarnings({"unchecked"})
+        HttpRequestFuture<T> future = (HttpRequestFuture<T>) (HttpRequestFuture<?>) pending;
+        return future;
+    }
+
+    /**
+     * Sends a request on a reusable {@link HttpExchange}, with the {@linkplain #setRequestTimeoutInMillis(int) default
+     * timeout}. See {@link #send(String, int, int, HttpRequest, HttpExchange)}.
+     */
+    public void send(String host, int port, HttpRequest request, HttpExchange exchange)
+            throws CannotExecuteRequestException {
+        this.send(host, port, this.requestTimeoutInMillis, request, exchange);
+    }
+
+    /**
+     * The allocation-free alternative to {@code execute()}: the response is handed to the exchange's callbacks on an
+     * I/O thread, and the exchange is reused for the next request instead of a new future being created for each.
+     * Sent from an exchange's own {@link HttpExchange#onComplete} over HTTP/1.1, a request allocates nothing.
+     *
+     * @param timeout request timeout in milliseconds, 0 for none.
+     * @throws IllegalStateException         if the exchange is still in flight.
+     * @throws CannotExecuteRequestException if the client is not running or its queue limit is reached.
+     */
+    public void send(String host, int port, int timeout, HttpRequest request, HttpExchange exchange)
+            throws CannotExecuteRequestException {
+        this.checkCanSend(host, port, request);
+        if (exchange == null) {
+            throw new IllegalArgumentException("HttpExchange cannot be null");
+        }
+        HttpExchange.Call call = exchange.call;
+        call.start(request, timeout, this.limiter);
+        RequestLimiter limiter = this.limiter;
+        if ((limiter != null) && !limiter.tryAcquire()) {
+            call.abort();
+            throw new CannotExecuteRequestException("Request queue is full");
+        }
+        if (this.autoInflate) {
+            request.headers().set(HttpHeaderNames.ACCEPT_ENCODING, HttpHeaderValues.GZIP_DEFLATE);
+        }
+        this.submit(host, port, call);
+    }
+
+    @Override
+    public boolean isHttps() {
+        return this.useSsl;
+    }
+
+    private void checkCanSend(String host, int port, HttpRequest request) throws CannotExecuteRequestException {
         if (!this.initialised) {
             throw new CannotExecuteRequestException(this.getClass().getSimpleName() + " was not initialised");
         }
@@ -268,29 +351,6 @@ public class DefaultHttpClient implements HttpClient {
         if (request == null) {
             throw new IllegalArgumentException("HttpRequest cannot be null");
         }
-        if (processor == null) {
-            throw new IllegalArgumentException("HttpResponseProcessor cannot be null");
-        }
-
-        if (this.countQueuedRequests && (this.queuedRequests.incrementAndGet() > this.maxQueuedRequests)) {
-            this.queuedRequests.decrementAndGet();
-            throw new CannotExecuteRequestException("Request queue is full");
-        }
-
-        if (this.autoInflate) {
-            request.headers().set(HttpHeaderNames.ACCEPT_ENCODING, HttpHeaderValues.GZIP_DEFLATE);
-        }
-
-        PendingRequest pending = new PendingRequest(request, processor, timeout, this.awaitSpinMicros * 1000L);
-        this.submit(new HostKey(host, port), pending);
-        @SuppressWarnings({"unchecked"})
-        HttpRequestFuture<T> future = (HttpRequestFuture<T>) (HttpRequestFuture<?>) pending;
-        return future;
-    }
-
-    @Override
-    public boolean isHttps() {
-        return this.useSsl;
     }
 
     // package-private (used by HostPool and PooledConnection) --------------------------------------------------------
@@ -303,24 +363,9 @@ public class DefaultHttpClient implements HttpClient {
         }
     }
 
-    /**
-     * Releases the request's slot in the queue limit. Call it before completing the request's future: a caller that
-     * awaits a future and immediately submits again must find the slot free.
-     */
-    void finished(PendingRequest request) {
-        if (this.countQueuedRequests && request.markFinished()) {
-            this.queuedRequests.decrementAndGet();
-        }
-    }
-
-    void fail(PendingRequest request, Throwable cause) {
-        this.finished(request);
-        request.setFailure(cause);
-    }
-
-    boolean canRetry(PendingRequest request) {
-        return (request.idempotent || this.restoreNonIdempotentOperations) &&
-               (request.attempts <= this.maxRequestRetries);
+    boolean canRetry(ClientCall request) {
+        return (request.idempotent() || this.restoreNonIdempotentOperations) &&
+               (request.attempts() <= this.maxRequestRetries);
     }
 
     boolean isTerminating() {
@@ -329,30 +374,46 @@ public class DefaultHttpClient implements HttpClient {
 
     // private helpers ------------------------------------------------------------------------------------------------
 
-    void resubmit(HostPool retired, PendingRequest request) {
-        this.submit(new HostKey(retired.host, retired.port), request);
+    void resubmit(HostPool retired, ClientCall request) {
+        this.submit(retired.host, retired.port, request);
     }
 
-    private void submit(HostKey key, PendingRequest request) {
+    private void submit(String host, int port, ClientCall request) {
+        IoThread io = (Thread.currentThread() instanceof IoThread thread) && (thread.owner == this) ? thread : null;
         for (;;) {
-            HostPool pool = this.pools.get(key);
-            if (pool == null) {
-                pool = this.pools.computeIfAbsent(key, k -> new HostPool(this, k.host(), k.port()));
-            }
-            if ((Thread.currentThread() instanceof IoThread io) && (io.owner == this) && !pool.retired) {
-                PooledConnection local = io.connectionFor(pool);
-                if ((local != null) && local.acceptLocal(request)) {
-                    return;
+            HostPool pool;
+            if (io != null) {
+                pool = io.lastPool;
+                if ((pool == null) || (pool.port != port) || pool.retired || !pool.host.equals(host)) {
+                    pool = io.lastPool = this.pool(host, port);
                 }
+                if (!pool.retired) {
+                    HostConnection current = io.current;
+                    if ((current != null) && (current.pool() == pool) && current.acceptLocal(request)) {
+                        return;
+                    }
+                    HostConnection local = io.connectionFor(pool);
+                    if ((local != null) && (local != current) && local.acceptLocal(request)) {
+                        return;
+                    }
+                }
+            } else {
+                pool = this.pool(host, port);
             }
             if (pool.submit(request)) {
                 return;
             }
             if (this.terminating) {
-                this.fail(request, HttpRequestFuture.SHUTTING_DOWN);
+                request.fail(HttpRequestFuture.SHUTTING_DOWN);
                 return;
             }
         }
+    }
+
+    private HostPool pool(String host, int port) {
+        HostKey key = new HostKey(host, port);
+        HostPool pool = this.pools.get(key);
+        return pool != null ? pool : this.pools.computeIfAbsent(key, k -> new HostPool(this, k.host, k.port));
     }
 
     private void connect(HostPool pool) {
@@ -365,14 +426,12 @@ public class DefaultHttpClient implements HttpClient {
             return;
         }
 
-        PooledConnection connection = new PooledConnection(pool, this, this.useSsl,
-                                                           this.pipelining ? this.maxRequestsInPipeline : 1);
         try {
             this.bootstrap.clone()
                     .handler(new ChannelInitializer<SocketChannel>() {
                         @Override
                         protected void initChannel(SocketChannel channel) {
-                            DefaultHttpClient.this.initPipeline(channel, pool, connection);
+                            DefaultHttpClient.this.initPipeline(channel, pool);
                         }
                     })
                     .connect(address)
@@ -387,26 +446,31 @@ public class DefaultHttpClient implements HttpClient {
         }
     }
 
-    private void initPipeline(SocketChannel channel, HostPool pool, PooledConnection connection) {
+    private void initPipeline(SocketChannel channel, HostPool pool) {
         ChannelPipeline pipeline = channel.pipeline();
         if (this.useSsl) {
             SslHandler ssl = this.sslContext.newHandler(channel.alloc(), pool.host, pool.port);
-            if (this.verifyHostname) {
-                SSLEngine engine = ssl.engine();
-                SSLParameters parameters = engine.getSSLParameters();
-                parameters.setEndpointIdentificationAlgorithm("HTTPS");
-                engine.setSSLParameters(parameters);
-            }
+            // Netty 4.2 client contexts verify host names by default, so turning it off must be explicit too; the JDK
+            // ignores a null algorithm here, an empty one disables the check.
+            SSLEngine engine = ssl.engine();
+            SSLParameters parameters = engine.getSSLParameters();
+            parameters.setEndpointIdentificationAlgorithm(this.verifyHostname ? "HTTPS" : "");
+            engine.setSSLParameters(parameters);
             pipeline.addLast("ssl", ssl);
+            if (this.http2Mode == Http2Mode.DISABLED) {
+                pipeline.addLast("handler", this.newHttp1Connection(pool, true));
+            } else {
+                pipeline.addLast("negotiator", new ProtocolNegotiator(this, pool));
+            }
+        } else if (this.http2Mode == Http2Mode.PRIOR_KNOWLEDGE) {
+            pipeline.addLast("handler", Http2ClientConnection.create(pool, this, false));
+        } else {
+            pipeline.addLast("handler", this.newHttp1Connection(pool, false));
         }
-        pipeline.addLast("codec", new HttpClientCodec(this.decoderConfig, false, false));
-        if (this.autoInflate) {
-            pipeline.addLast("inflater", new HttpContentDecompressor(0));
-        }
-        if (this.aggregateResponseChunks) {
-            pipeline.addLast("aggregator", new HttpObjectAggregator(MAX_AGGREGATED_RESPONSE_BYTES));
-        }
-        pipeline.addLast("handler", connection);
+    }
+
+    PooledConnection newHttp1Connection(HostPool pool, boolean awaitHandshake) {
+        return new PooledConnection(pool, this, awaitHandshake, this.pipelining ? this.maxRequestsInPipeline : 1);
     }
 
     private void sweepInactivePools() {
@@ -423,11 +487,11 @@ public class DefaultHttpClient implements HttpClient {
             this.pools.remove(entry.getKey(), pool);
             pool.retired = true;
             // Submissions that raced with the retirement and lost go to a fresh pool.
-            PendingRequest request;
+            ClientCall request;
             while ((request = pool.pending.poll()) != null) {
-                this.submit(entry.getKey(), request);
+                this.submit(pool.host, pool.port, request);
             }
-            for (PooledConnection connection : pool.connections) {
+            for (HostConnection connection : pool.connections) {
                 connection.close();
             }
         }
@@ -444,7 +508,27 @@ public class DefaultHttpClient implements HttpClient {
         }
     }
 
-    private record HostKey(String host, int port) {
+    private static final class HostKey {
+
+        final String host;
+        final int port;
+        private final int hash;
+
+        HostKey(String host, int port) {
+            this.host = host;
+            this.port = port;
+            this.hash = (host.hashCode() * 31) + port;
+        }
+
+        @Override
+        public boolean equals(Object other) {
+            return (other instanceof HostKey key) && (key.port == this.port) && key.host.equals(this.host);
+        }
+
+        @Override
+        public int hashCode() {
+            return this.hash;
+        }
     }
 
     // getters & setters ----------------------------------------------------------------------------------------------
@@ -511,6 +595,25 @@ public class DefaultHttpClient implements HttpClient {
         this.autoInflate = autoInflate;
     }
 
+    public int getMaxReadSize() {
+        return this.maxReadSize;
+    }
+
+    /**
+     * Largest buffer a single read from a connection fills, in bytes; reads grow towards it while connections keep
+     * them full. Every read costs a system call and a pass of parsing, callbacks and writing the requests they free,
+     * so when responses stream in faster than that (deep pipelines, large bodies), bigger reads cost less per response:
+     * with 200 requests in flight per connection, 256 KB reads gave a third more throughput than Netty's default of
+     * 64 KB. Read buffers are pooled and only grow while reads fill them. Defaults to 262144.
+     */
+    public void setMaxReadSize(int maxReadSize) {
+        if (maxReadSize < 1024) {
+            throw new IllegalArgumentException("MaxReadSize must be >= 1024");
+        }
+        this.ensureNotInitialised();
+        this.maxReadSize = maxReadSize;
+    }
+
     public int getRequestChunkSize() {
         return this.requestChunkSize;
     }
@@ -562,8 +665,10 @@ public class DefaultHttpClient implements HttpClient {
      * Maximum number of unfinished requests (queued or in flight) across all hosts; beyond it {@code execute()} throws
      * {@link CannotExecuteRequestException}. Defaults to {@link Short#MAX_VALUE}.
      * <p/>
-     * {@link Integer#MAX_VALUE} means no limit, and also skips the bookkeeping the limit needs: a counter shared by
-     * every thread, updated twice per request. Use it when something upstream already bounds the load.
+     * The limit is never exceeded, but for limits of 128 per I/O thread or more, I/O threads reserve slots in small
+     * batches to keep the shared count off the hot path, so within about 3% of the limit a request may be refused a
+     * little early. {@link Integer#MAX_VALUE} means no limit and skips the bookkeeping altogether; use it when
+     * something upstream already bounds the load.
      */
     public void setMaxQueuedRequests(int maxQueuedRequests) {
         if (maxQueuedRequests < 1) {
@@ -586,6 +691,27 @@ public class DefaultHttpClient implements HttpClient {
         }
         this.ensureNotInitialised();
         this.connectionTimeoutInMillis = connectionTimeoutInMillis;
+    }
+
+    public int getIdleConnectionTimeoutInMillis() {
+        return this.idleConnectionTimeoutInMillis;
+    }
+
+    /**
+     * How long a connection may sit unused in the pool before it is closed, in milliseconds; 0 keeps idle connections
+     * open until the server closes them. Defaults to 30000.
+     * <p/>
+     * Servers, load balancers and NAT devices drop idle connections, often silently; a request sent on one of those
+     * only fails (or times out) once it is too late to send it elsewhere. Keep this below the shortest idle limit on
+     * the way to the server. A server's {@code Keep-Alive: timeout=N} response header lowers it for that connection
+     * to half of N seconds.
+     */
+    public void setIdleConnectionTimeoutInMillis(int idleConnectionTimeoutInMillis) {
+        if (idleConnectionTimeoutInMillis < 0) {
+            throw new IllegalArgumentException("IdleConnectionTimeoutInMillis must be >= 0 (0 means no timeout)");
+        }
+        this.ensureNotInitialised();
+        this.idleConnectionTimeoutInMillis = idleConnectionTimeoutInMillis;
     }
 
     public int getRequestTimeoutInMillis() {
@@ -635,6 +761,25 @@ public class DefaultHttpClient implements HttpClient {
     public void setPipelining(boolean pipelining) {
         this.ensureNotInitialised();
         this.pipelining = pipelining;
+    }
+
+    public Http2Mode getHttp2Mode() {
+        return this.http2Mode;
+    }
+
+    /**
+     * Whether to use HTTP/2, and how to agree on it with servers. Defaults to {@link Http2Mode#DISABLED}.
+     * <p/>
+     * Over HTTP/2 each host gets multiplexed connections (each carrying as many concurrent requests as the server
+     * allows), {@linkplain #setPipelining(boolean) pipelining} settings don't apply, and a request that times out
+     * only resets its own stream.
+     */
+    public void setHttp2Mode(Http2Mode http2Mode) {
+        if (http2Mode == null) {
+            throw new IllegalArgumentException("Http2Mode cannot be null");
+        }
+        this.ensureNotInitialised();
+        this.http2Mode = http2Mode;
     }
 
     public int getMaxRequestsInPipeline() {
@@ -700,7 +845,12 @@ public class DefaultHttpClient implements HttpClient {
     }
 
     /**
-     * Number of event loop (I/O) threads; 0 (the default) uses Netty's default of twice the number of cores.
+     * Number of event loop (I/O) threads. 0, the default, means one per core (or the {@code io.netty.eventLoopThreads}
+     * system property): Netty's own default of two per core was no faster and up to 10% slower in our measurements.
+     * <p/>
+     * Each connection lives on one thread. On Linux, keep at least one thread per connection, up to the number of cores:
+     * threads shared by several busy connections cut throughput by half or more. On macOS the opposite held when
+     * pipelining: two connections per thread gave the most throughput, and fewer threads the least CPU per request.
      */
     public void setIoThreads(int ioThreads) {
         if (ioThreads < 0) {
@@ -762,12 +912,12 @@ public class DefaultHttpClient implements HttpClient {
     }
 
     /**
-     * Low-latency option, Linux only: I/O threads spin in epoll instead of sleeping, so neither a submitted request nor
-     * an arriving response has to wake a thread up. Every I/O thread then uses a full core even when idle, so combine
-     * it with a small {@link #setIoThreads(int)} and keep spinning threads below the number of spare cores; on an
-     * oversubscribed machine it is several times slower. Requires the {@link Transport#EPOLL} transport
-     * ({@link Transport#AUTO} picks it): {@link #init()} throws {@link IllegalStateException} otherwise. Defaults to
-     * {@code false}, or to the {@code hotpotato.busyPollIo} system property.
+     * Low-latency option: I/O threads poll for events without ever sleeping, so neither a submitted request nor an
+     * arriving response has to wake a thread up. Every I/O thread then uses a full core even when idle, so combine it
+     * with a small {@link #setIoThreads(int)} and keep spinning threads below the number of spare cores; on an
+     * oversubscribed machine it is several times slower. Works with epoll (which {@link Transport#AUTO} then picks
+     * over io_uring), kqueue and NIO; with {@link Transport#IO_URING}, {@link #init()} throws
+     * {@link IllegalStateException}. Defaults to {@code false}, or to the {@code hotpotato.busyPollIo} system property.
      */
     public void setBusyPollIo(boolean busyPollIo) {
         this.ensureNotInitialised();

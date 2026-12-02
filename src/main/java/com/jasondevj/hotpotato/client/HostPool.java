@@ -32,10 +32,12 @@ import java.util.concurrent.atomic.AtomicInteger;
  * pull from {@link #pending} on their own event loop. A connection that just read responses writes the next requests
  * itself, without any thread hand-off, taking as many as it has room for and flushing once.
  * <p/>
- * Only connections with nothing in flight are {@link #idle}: a connection still waiting for responses drains the
- * queue when they arrive anyway. Waking busy pipelining connections for every request instead spreads requests thinly
- * over all connections, one write per request, and halved pipelined throughput in benchmarks. Idle connections are
- * woken most-recently-idle first, which keeps traffic on as few, already warm, connections as possible.
+ * Only HTTP/1.1 connections with nothing in flight are listed in {@link #idle}: a connection still waiting for
+ * responses drains the queue when they arrive anyway. Waking busy pipelining connections for every request instead
+ * spreads requests thinly over all connections, one write per request, and halved pipelined throughput in benchmarks.
+ * HTTP/2 connections list themselves whenever they have room for another stream, since a request waiting for a
+ * response on another stream would add latency for nothing. Connections are woken most-recently-listed first, which
+ * keeps traffic on as few, already warm, connections as possible.
  * <p/>
  * Lost wake-ups are ruled out by a Dekker-style handshake on two sequentially consistent collections: a caller offers
  * to {@link #pending} and then polls {@link #idle}, while a connection that runs out of work pushes itself onto
@@ -49,10 +51,10 @@ final class HostPool {
     final String host;
     final int port;
 
-    final ConcurrentLinkedDeque<PendingRequest> pending = new ConcurrentLinkedDeque<>();
+    final ConcurrentLinkedDeque<ClientCall> pending = new ConcurrentLinkedDeque<>();
     // Used as a LIFO stack.
-    final ConcurrentLinkedDeque<PooledConnection> idle = new ConcurrentLinkedDeque<>();
-    final Set<PooledConnection> connections = ConcurrentHashMap.newKeySet();
+    final ConcurrentLinkedDeque<HostConnection> idle = new ConcurrentLinkedDeque<>();
+    final Set<HostConnection> connections = ConcurrentHashMap.newKeySet();
     // Open plus still connecting.
     final AtomicInteger connectionCount = new AtomicInteger();
 
@@ -70,7 +72,7 @@ final class HostPool {
      * @return {@code false} if this pool was retired before the request could be handed over; the caller must then
      *         submit it again (to a fresh pool, or fail it if the client is terminating).
      */
-    boolean submit(PendingRequest request) {
+    boolean submit(ClientCall request) {
         this.pending.offer(request);
         if (this.retired) {
             // Whoever retired the pool drains pending afterwards; exactly one of us gets the request back.
@@ -81,7 +83,7 @@ final class HostPool {
     }
 
     void dispatch() {
-        PooledConnection connection;
+        HostConnection connection;
         while ((connection = this.idle.poll()) != null) {
             connection.unlistIdle();
             if (connection.wake()) {
@@ -105,7 +107,7 @@ final class HostPool {
     /**
      * @return {@code false} if the pool was retired while the connection was being established.
      */
-    boolean connectionReady(PooledConnection connection) {
+    boolean connectionReady(HostConnection connection) {
         this.connections.add(connection);
         return !this.retired;
     }
@@ -122,26 +124,27 @@ final class HostPool {
      * @param inFlight  requests that were written to the connection but had not completed, in write order.
      * @param neverSent requests handed to the connection that it never wrote, in submission order.
      */
-    void connectionClosed(PooledConnection connection, List<PendingRequest> inFlight,
-                          List<PendingRequest> neverSent) {
+    void connectionClosed(HostConnection connection, List<ClientCall> inFlight, List<ClientCall> neverSent) {
         this.connections.remove(connection);
         this.connectionCount.decrementAndGet();
 
-        List<PendingRequest> requeue = new ArrayList<>(inFlight.size() + neverSent.size());
-        for (PendingRequest request : inFlight) {
+        List<ClientCall> requeue = new ArrayList<>(inFlight.size() + neverSent.size());
+        for (ClientCall request : inFlight) {
             if (request.isDone()) {
-                this.client.finished(request);
+                request.released();
             } else if (this.client.isTerminating()) {
-                this.client.fail(request, HttpRequestFuture.SHUTTING_DOWN);
+                request.fail(HttpRequestFuture.SHUTTING_DOWN);
             } else if (this.client.canRetry(request)) {
                 requeue.add(request);
             } else {
-                this.client.fail(request, HttpRequestFuture.CONNECTION_LOST);
+                request.fail(HttpRequestFuture.CONNECTION_LOST);
             }
         }
-        for (PendingRequest request : neverSent) {
-            if (this.client.isTerminating()) {
-                this.client.fail(request, HttpRequestFuture.SHUTTING_DOWN);
+        for (ClientCall request : neverSent) {
+            if (request.isDone()) {
+                request.released();
+            } else if (this.client.isTerminating()) {
+                request.fail(HttpRequestFuture.SHUTTING_DOWN);
             } else {
                 requeue.add(request);
             }
@@ -149,7 +152,7 @@ final class HostPool {
 
         if (this.retired) {
             // Nothing drains a retired pool any more; hand the requests to whatever pool is current for this host.
-            for (PendingRequest request : requeue) {
+            for (ClientCall request : requeue) {
                 this.client.resubmit(this, request);
             }
             return;
@@ -166,9 +169,9 @@ final class HostPool {
     }
 
     void failPending(Throwable cause) {
-        PendingRequest request;
+        ClientCall request;
         while ((request = this.pending.poll()) != null) {
-            this.client.fail(request, cause);
+            request.fail(cause);
         }
     }
 
